@@ -9,8 +9,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src.config import CORR_THRESHOLD, IQR_MULTIPLIER
-from src.llm_insights import generate_structured_insights
+from src.config import CORR_THRESHOLD, IQR_MULTIPLIER, LLM_FALLBACK_MODELS, LLM_MAX_RETRIES, LLM_RETRY_DELAY
+from src.llm_insights import generate_ai_insights, generate_structured_insights
 from src.loader import clean_and_split, load_and_clean, load_csv
 from src.stats_engine import (
     build_json_eda,
@@ -113,19 +113,33 @@ def test_llm_insights_handles_missing_key_network_error_and_bad_json() -> None:
     """Verify Stage 06 falls back safely on missing/placeholder keys, API errors, and invalid JSON."""
     payload = build_json_eda(
         cleaning_audit={
-            "structural": {"n": 5, "k": 2, "k_num": 2, "k_cat": 0},
-            "duplicates_removed": 0,
-            "rows_with_missing": 0,
-            "missing_summary": {},
+            "structural": {"n": 25, "k": 4, "k_num": 3, "k_cat": 1},
+            "duplicates_removed": 1,
+            "rows_with_missing": 2,
+            "missing_summary": {
+                "income": {"missing_count": 2, "missing_pct": 8.0, "has_missing": True},
+            },
         },
         univariate_stats={"numerical": {}, "categorical": {}},
-        strong_correlations=[],
-        outlier_flags={},
+        strong_correlations=[{"feature_x": "spend", "feature_y": "revenue", "r": 0.92}],
+        outlier_flags={
+            "revenue": {
+                "iqr_outlier_count": 1,
+                "iqr_outlier_pct": 4.0,
+                "z_outlier_count": 1,
+                "z_outlier_pct": 4.0,
+                "combined_outlier_count": 1,
+                "combined_outlier_pct": 4.0,
+                "lower_bound": 100.0,
+                "upper_bound": 900.0,
+                "max_abs_z": 3.4,
+            }
+        },
     )
 
     missing_res = generate_structured_insights(payload, api_key="")
     assert missing_res["status"] == "fallback"
-    assert "executive_summary" in missing_res
+    assert "25 cleaned rows" in missing_res["executive_summary"]
 
     placeholder_res = generate_structured_insights(payload, api_key="your_key_here")
     assert placeholder_res["status"] == "fallback"
@@ -144,6 +158,8 @@ def test_llm_insights_handles_missing_key_network_error_and_bad_json() -> None:
         net_res = generate_structured_insights(payload, api_key="valid-test-key")
     assert net_res["status"] == "fallback"
     assert "network down" in net_res["error"]
+    assert "503" not in net_res["executive_summary"]
+    assert "spend vs revenue" in net_res["executive_summary"]
 
     valid_json_resp = MagicMock()
     valid_json_resp.text = json.dumps(
@@ -165,6 +181,74 @@ def test_llm_insights_handles_missing_key_network_error_and_bad_json() -> None:
         ok_res = generate_structured_insights(payload, api_key="valid-test-key")
     assert ok_res["status"] == "ok"
     assert ok_res["key_patterns"][0]["title"] == "Linear Scaling"
+
+
+def test_llm_insights_retries_503_across_fallback_models_and_builds_local_report() -> None:
+    """Verify Stage 06 retries 503/429 with exponential backoff and falls back cleanly."""
+    payload = build_json_eda(
+        cleaning_audit={
+            "structural": {"n": 25, "k": 4, "k_num": 3, "k_cat": 1},
+            "duplicates_removed": 0,
+            "rows_with_missing": 0,
+            "missing_summary": {},
+        },
+        univariate_stats={"numerical": {}, "categorical": {}},
+        strong_correlations=[{"feature_x": "x", "feature_y": "y", "r": 0.88}],
+        outlier_flags={
+            "y": {
+                "iqr_outlier_count": 2,
+                "iqr_outlier_pct": 8.0,
+                "z_outlier_count": 1,
+                "z_outlier_pct": 4.0,
+                "combined_outlier_count": 2,
+                "combined_outlier_pct": 8.0,
+                "lower_bound": 0.0,
+                "upper_bound": 10.0,
+                "max_abs_z": 3.2,
+            }
+        },
+    )
+
+    # Case 1: Transient 503 on first attempt, recovers on second attempt with exponential backoff
+    ok_resp = MagicMock()
+    ok_resp.text = json.dumps(
+        {
+            "executive_summary": "Recovered after transient spike.",
+            "key_patterns": [{"title": "Pattern", "finding": "Strong r.", "metric_evidence": "r = 0.88"}],
+            "data_quality_and_outliers": ["2 outliers in y."],
+            "recommendations": ["Inspect y outliers."],
+        }
+    )
+    client_recover = MagicMock()
+    client_recover.models.generate_content.side_effect = [
+        RuntimeError("503 UNAVAILABLE"),
+        ok_resp,
+    ]
+    with (
+        patch("src.llm_insights.genai.Client", return_value=client_recover),
+        patch("src.llm_insights.time.sleep") as mock_sleep,
+    ):
+        recovered = generate_ai_insights(payload, api_key="valid-test-key", model="gemini-2.5-flash")
+    assert recovered["status"] == "ok"
+    mock_sleep.assert_called_once_with(LLM_RETRY_DELAY * (2**0))
+
+    # Case 2: All fallback models exhaust retries on 503/429 -> deterministic local summary
+    client_overload = MagicMock()
+    client_overload.models.generate_content.side_effect = RuntimeError("429 RESOURCE_EXHAUSTED")
+    with (
+        patch.dict("os.environ", {"GEMINI_MODEL": ""}),
+        patch("src.llm_insights.genai.Client", return_value=client_overload),
+        patch("src.llm_insights.time.sleep") as mock_sleep_all,
+    ):
+        fallback_res = generate_ai_insights(payload, api_key="valid-test-key", model="gemini-2.5-flash")
+
+    assert fallback_res["status"] == "fallback"
+    assert client_overload.models.generate_content.call_count == len(LLM_FALLBACK_MODELS) * LLM_MAX_RETRIES
+    assert mock_sleep_all.call_count == len(LLM_FALLBACK_MODELS) * LLM_MAX_RETRIES - 1
+    assert "429" not in fallback_res["executive_summary"]
+    assert "25 cleaned rows" in fallback_res["executive_summary"]
+    assert "x vs y" in fallback_res["executive_summary"]
+    assert "8.0%" in fallback_res["executive_summary"]
 
 
 def test_sample_dataset_loads_end_to_end() -> None:

@@ -109,7 +109,7 @@ def _render_insight_cards(json_report: dict[str, Any]) -> None:
     Outputs: None (writes formatted Streamlit components).
     """
     if json_report.get("status") == "fallback":
-        st.warning(json_report.get("error", "AI insights fell back to local summary."))
+        st.warning("Gemini API unavailable or unconfigured — displaying deterministic local statistical summary.")
 
     st.markdown("#### Executive Summary")
     st.info(json_report.get("executive_summary", "No summary available."))

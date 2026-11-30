@@ -26,3 +26,6 @@ PREVIEW_ROWS: int = 10  # Maximum sample rows shown in the dataset preview table
 OUTPUTS_DIR: str = "outputs"  # Directory for saved charts, JSON_EDA, and markdown/JSON reports
 LLM_TEMPERATURE: float = 0.2  # Low temperature ensures deterministic, factual analytical synthesis
 LLM_MODEL: str = "gemini-2.5-flash"  # Fast structured-JSON model for EDA synthesis
+LLM_FALLBACK_MODELS: list[str] = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"]  # Ordered fallback models to bypass transient 503 high-demand spikes
+LLM_MAX_RETRIES: int = 3  # Number of retry attempts with exponential backoff for temporary server overload
+LLM_RETRY_DELAY: float = 1.5  # Base delay in seconds before retrying transient 503/429 API errors
